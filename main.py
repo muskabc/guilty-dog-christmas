@@ -41,7 +41,8 @@ def audit_png(blob):
     cursor = len(PNG_SIGNATURE)
     kinds = []
     width = height = None
-    saw_image_data = False
+    bit_depth = colour_type = None
+    pixel_stream = bytearray()
 
     while cursor < len(blob):
         if cursor + 8 > len(blob):
@@ -62,8 +63,11 @@ def audit_png(blob):
             if length != 13:
                 raise PictureProblem("IHDR is not 13 bytes")
             width, height = struct.unpack_from(">II", body, 0)
+            bit_depth, colour_type = body[8], body[9]
+            if body[10] != 0 or body[11] != 0 or body[12] != 0:
+                raise PictureProblem("only plain non-interlaced PNGs are staged")
         elif kind == b"IDAT":
-            saw_image_data = True
+            pixel_stream.extend(body)
         elif kind == b"IEND":
             if body_end + 4 != len(blob):
                 raise PictureProblem("trailing bytes after IEND")
@@ -74,10 +78,27 @@ def audit_png(blob):
 
     if not kinds or kinds[0] != "IHDR":
         raise PictureProblem("first chunk is not IHDR")
-    if not saw_image_data:
+    if not pixel_stream:
         raise PictureProblem("no IDAT chunk carries the pixels")
     if (width, height) != (EXPECTED_EDGE, EXPECTED_EDGE):
         raise PictureProblem(f"geometry is {width}x{height}, gate wants 1024x1024")
+
+    channels = {0: 1, 2: 3, 3: 1, 4: 2, 6: 4}.get(colour_type)
+    if channels is None or bit_depth not in (1, 2, 4, 8, 16):
+        raise PictureProblem(f"unsupported colour type {colour_type} at depth {bit_depth}")
+    try:
+        raw = zlib.decompress(bytes(pixel_stream))
+    except zlib.error as error:
+        raise PictureProblem(f"pixel stream does not inflate: {error}") from error
+    row_bytes = (width * channels * bit_depth + 7) // 8
+    if len(raw) != height * (row_bytes + 1):
+        raise PictureProblem(
+            f"inflated pixels are {len(raw)} bytes, geometry implies "
+            f"{height * (row_bytes + 1)}"
+        )
+    filters = {raw[row * (row_bytes + 1)] for row in range(height)}
+    if not filters <= {0, 1, 2, 3, 4}:
+        raise PictureProblem(f"scanlines carry unknown filter bytes {sorted(filters)}")
     return width, height, kinds
 
 
